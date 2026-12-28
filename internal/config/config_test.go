@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/MakeNowJust/heredoc/v2"
+	"github.com/adrg/xdg"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zalando/go-keyring"
@@ -237,6 +238,149 @@ func Test_Set_ClearRemovesKeyringEntry(t *testing.T) {
 	require.NoError(t, c.Set("gitlab.com", "token", ""))
 	_, err := keyring.Get("glab:gitlab.com:token", "")
 	require.Error(t, err)
+}
+
+func Test_Set_NonDefaultConfigDirPreservesKeyring(t *testing.T) {
+	seedUserKeyring := func(t *testing.T) {
+		t.Helper()
+		keyring.MockInit()
+		t.Cleanup(keyring.MockInit)
+		for key, val := range map[string]string{
+			"glab:gitlab.com:token":                "user-pat",
+			"glab:gitlab.com":                      "user-legacy-pat",
+			"glab:gitlab.com:oauth2_refresh_token": "user-refresh",
+			"glab:gitlab.com:refresh_token":        "user-legacy-refresh",
+			"glab:gitlab.com:job_token":            "user-job-token",
+		} {
+			require.NoError(t, keyring.Set(key, "", val))
+		}
+	}
+
+	assertUserKeyringIntact := func(t *testing.T) {
+		t.Helper()
+		for key, want := range map[string]string{
+			"glab:gitlab.com:token":                "user-pat",
+			"glab:gitlab.com":                      "user-legacy-pat",
+			"glab:gitlab.com:oauth2_refresh_token": "user-refresh",
+			"glab:gitlab.com:refresh_token":        "user-legacy-refresh",
+			"glab:gitlab.com:job_token":            "user-job-token",
+		} {
+			got, err := keyring.Get(key, "")
+			require.NoError(t, err, "keyring entry %q must remain untouched", key)
+			assert.Equal(t, want, got)
+		}
+	}
+
+	t.Run("file-mode writes via GLAB_CONFIG_DIR leave user keyring intact", func(t *testing.T) {
+		setupTestHome(t)
+		setupXDGHome(t)
+		t.Cleanup(xdg.Reload)
+		t.Setenv("GLAB_CONFIG_DIR", t.TempDir())
+		seedUserKeyring(t)
+
+		cfg, err := ParseDefaultConfig()
+		require.ErrorIs(t, err, os.ErrNotExist)
+
+		require.NoError(t, cfg.Set("gitlab.com", "token", "tool-pat"))
+		require.NoError(t, cfg.Set("gitlab.com", "oauth2_refresh_token", "tool-refresh"))
+		require.NoError(t, cfg.Set("gitlab.com", "job_token", "tool-job"))
+
+		assertUserKeyringIntact(t)
+	})
+
+	t.Run("clearing credentials via GLAB_CONFIG_DIR leaves user keyring intact", func(t *testing.T) {
+		setupTestHome(t)
+		setupXDGHome(t)
+		t.Cleanup(xdg.Reload)
+		t.Setenv("GLAB_CONFIG_DIR", t.TempDir())
+		seedUserKeyring(t)
+
+		cfg, err := ParseDefaultConfig()
+		require.ErrorIs(t, err, os.ErrNotExist)
+
+		require.NoError(t, cfg.Set("gitlab.com", "token", ""))
+		require.NoError(t, cfg.Set("gitlab.com", "oauth2_refresh_token", ""))
+		require.NoError(t, cfg.Set("gitlab.com", "job_token", ""))
+
+		assertUserKeyringIntact(t)
+	})
+
+	t.Run("explicit use_keyring host in separate dir still cleans its keyring entry", func(t *testing.T) {
+		setupTestHome(t)
+		setupXDGHome(t)
+		t.Cleanup(xdg.Reload)
+		t.Setenv("GLAB_CONFIG_DIR", t.TempDir())
+		seedUserKeyring(t)
+
+		cfg, err := ParseDefaultConfig()
+		require.ErrorIs(t, err, os.ErrNotExist)
+
+		require.NoError(t, cfg.Set("gitlab.com", "use_keyring", "true"))
+		require.NoError(t, cfg.Set("gitlab.com", "token", ""))
+
+		_, err = keyring.Get("glab:gitlab.com:token", "")
+		require.ErrorIs(t, err, keyring.ErrNotFound)
+	})
+}
+
+func Test_Set_DefaultConfigDirStillCleansKeyring(t *testing.T) {
+	t.Run("switching keyring to file mode in XDG default dir deletes stale entry", func(t *testing.T) {
+		setupTestHome(t)
+		setupXDGHome(t)
+		t.Cleanup(xdg.Reload)
+		keyring.MockInit()
+		t.Cleanup(keyring.MockInit)
+
+		cfg, err := ParseDefaultConfig()
+		require.ErrorIs(t, err, os.ErrNotExist)
+
+		require.NoError(t, cfg.Set("gitlab.com", "use_keyring", "true"))
+		require.NoError(t, cfg.Set("gitlab.com", "token", "glpat-keyring"))
+		require.NoError(t, cfg.Set("gitlab.com", "use_keyring", "false"))
+		require.NoError(t, cfg.Set("gitlab.com", "token", "glpat-file"))
+
+		_, err = keyring.Get("glab:gitlab.com:token", "")
+		require.ErrorIs(t, err, keyring.ErrNotFound)
+	})
+
+	t.Run("clearing credential in legacy default dir deletes legacy keyring entry", func(t *testing.T) {
+		homeDir := setupTestHome(t)
+		setupXDGHome(t)
+		t.Cleanup(xdg.Reload)
+		keyring.MockInit()
+		t.Cleanup(keyring.MockInit)
+
+		legacyDir := filepath.Join(homeDir, ".config", "glab-cli")
+		require.NoError(t, os.MkdirAll(legacyDir, 0o750))
+		seedFile(t, legacyDir, "config.yml", "hosts:\n  gitlab.com:\n    api_protocol: https\n")
+		require.NoError(t, keyring.Set("glab:gitlab.com", "", "legacy-pat"))
+
+		cfg, err := ParseDefaultConfig()
+		require.NoError(t, err)
+
+		require.NoError(t, cfg.Set("gitlab.com", "token", ""))
+
+		_, err = keyring.Get("glab:gitlab.com", "")
+		require.ErrorIs(t, err, keyring.ErrNotFound)
+	})
+
+	t.Run("GLAB_CONFIG_DIR pointing at the default dir still cleans keyring", func(t *testing.T) {
+		setupTestHome(t)
+		xdgHome := setupXDGHome(t)
+		t.Cleanup(xdg.Reload)
+		t.Setenv("GLAB_CONFIG_DIR", filepath.Join(xdgHome, "glab-cli"))
+		keyring.MockInit()
+		t.Cleanup(keyring.MockInit)
+		require.NoError(t, keyring.Set("glab:gitlab.com:token", "", "glpat-keyring"))
+
+		cfg, err := ParseDefaultConfig()
+		require.ErrorIs(t, err, os.ErrNotExist)
+
+		require.NoError(t, cfg.Set("gitlab.com", "token", "glpat-file"))
+
+		_, err = keyring.Get("glab:gitlab.com:token", "")
+		require.ErrorIs(t, err, keyring.ErrNotFound)
+	})
 }
 
 func Test_InCI(t *testing.T) {

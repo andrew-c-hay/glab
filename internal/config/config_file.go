@@ -307,6 +307,29 @@ func isSharedConfigDir(dir string) bool {
 	})
 }
 
+// isDefaultConfigDir reports whether dir is one of the user's default
+// configuration directories (the XDG user config directory or the legacy
+// ~/.config/glab-cli directory). An empty dir represents an in-memory config,
+// which counts as default unless GLAB_CONFIG_DIR redirects elsewhere.
+func isDefaultConfigDir(dir string) bool {
+	if dir == "" {
+		glabDir := os.Getenv("GLAB_CONFIG_DIR")
+		if glabDir == "" {
+			return true
+		}
+		dir = glabDir
+	}
+
+	resolved := resolvePath(dir)
+	if xdg.ConfigHome != "" && resolvePath(filepath.Join(xdg.ConfigHome, "glab-cli")) == resolved {
+		return true
+	}
+	if legacy := legacyConfigDir(); legacy != "" && resolvePath(legacy) == resolved {
+		return true
+	}
+	return false
+}
+
 // resolvePath follows symlinks where it can and falls back to an absolute path,
 // so two names for one directory compare equal.
 func resolvePath(p string) string {
