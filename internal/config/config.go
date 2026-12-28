@@ -600,7 +600,9 @@ func (c *fileConfig) lockedSyncKeyring(hostname, key, value string) (string, err
 // storing to the file or clearing the value, any stale keyring copy is removed
 // so that switching keyring->file, or logging out, never orphans a secret,
 // regardless of the order in which use_keyring and the credential are written.
-// The keyring cleanup is skipped in CI, where the keyring is left untouched.
+// File-mode cleanup is skipped in CI and for non-default configuration
+// directories (such as a separate GLAB_CONFIG_DIR), which do not own the user's
+// keyring entries.
 func (c *fileConfig) syncKeyring(hostname, key, value string) (string, error) {
 	useKeyring, _ := c.Get(hostname, "use_keyring")
 	switch {
@@ -615,11 +617,12 @@ func (c *fileConfig) syncKeyring(hostname, key, value string) (string, error) {
 			return value, keyringError{fmt.Errorf("failed to store %q in the operating system's keyring for host %q: %w", key, hostname, err)}
 		}
 		return "", nil
-	case useKeyring == "true" || !InCI():
-		// Keyring mode clearing the value, or file mode storing/clearing: remove any
-		// keyring copy so switching keyring->file, or logging out, does not orphan a
-		// secret. Skipped in CI, where the keyring is left untouched (and file mode
-		// is the default there anyway).
+	case useKeyring == "true" || (!InCI() && isDefaultConfigDir(c.dir)):
+		// Keyring mode clearing the value, or file mode storing/clearing in the
+		// default configuration directory: remove any keyring copy so switching
+		// keyring->file, or logging out, does not orphan a secret. Skipped in CI
+		// and for non-default configuration directories, which do not own the
+		// user's keyring entries.
 		deleteFromKeyring(hostname, key)
 	}
 	return value, nil
